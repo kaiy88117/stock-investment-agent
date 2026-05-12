@@ -12,6 +12,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.outputs import ChatResult, ChatGeneration
 from langgraph.prebuilt import create_react_agent
 import time
+import asyncio
 
 from src.utils.state_definition import AgentState
 from src.tools.mcp_client import get_mcp_tools
@@ -23,6 +24,9 @@ from dotenv import load_dotenv
 load_dotenv(override=True)
 
 logger = setup_logger(__name__)
+
+REACT_RECURSION_LIMIT = 5
+AGENT_TIMEOUT_SECONDS = 120
 
 
 async def fundamental_agent(state: AgentState) -> AgentState:
@@ -126,6 +130,7 @@ async def fundamental_agent(state: AgentState) -> AgentState:
             logger.info(
                 f"{WAIT_ICON} FundamentalAgent: Creating ReAct agent...")
             agent = create_react_agent(llm, mcp_tools)
+            agent = agent.with_config({"recursion_limit": REACT_RECURSION_LIMIT})
 
             # 4. 准备输入数据，构建详细的分析请求
             stock_code = current_data.get('stock_code', 'Unknown')
@@ -166,7 +171,13 @@ async def fundamental_agent(state: AgentState) -> AgentState:
             }
 
             # 调用 Agent执行分析
-            response = await agent.ainvoke(input_data)
+            response = await asyncio.wait_for(
+                agent.ainvoke(
+                    input_data,
+                    config={"recursion_limit": REACT_RECURSION_LIMIT}
+                ),
+                timeout=AGENT_TIMEOUT_SECONDS
+            )
 
             end_time = time.time()
             execution_time = end_time - start_time
@@ -246,6 +257,25 @@ async def fundamental_agent(state: AgentState) -> AgentState:
             return {
                 "data": current_data,
                 "messages": updated_messages,
+                "metadata": current_metadata
+            }
+
+        except asyncio.TimeoutError:
+            timeout_message = "该 Agent 超时，使用已获取信息生成简要分析。"
+            logger.warning(
+                f"{ERROR_ICON} FundamentalAgent: Timed out after {AGENT_TIMEOUT_SECONDS} seconds.")
+            current_data["fundamental_analysis_error"] = timeout_message
+            current_data["fundamental_analysis"] = timeout_message
+            current_metadata["fundamental_agent_timeout"] = True
+            current_metadata["fundamental_agent_execution_time"] = f">={AGENT_TIMEOUT_SECONDS} seconds"
+
+            total_execution_time = time.time() - agent_start_time
+            execution_logger.log_agent_complete(
+                agent_name, current_data, total_execution_time, False, timeout_message)
+
+            return {
+                "data": current_data,
+                "messages": current_messages,
                 "metadata": current_metadata
             }
 
